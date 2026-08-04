@@ -25,10 +25,19 @@ from playwright.sync_api import sync_playwright
 SESSION_DIR = Path(os.environ.get("GARMIN_SESSION_DIR", Path.home() / ".garminmcp"))
 SESSION_FILE = SESSION_DIR / "session.json"
 
-LOGIN_URL = "https://connect.garmin.com/signin"
+LOGIN_URL = "https://connect.garmin.com/modern"
 ORIGIN_URL = "https://connect.garmin.com/site-status/garmin-connect-status.json"
 
 mcp = MCPServer("garmin")
+
+
+def _launch_real_chrome(p, headless: bool):
+    """Launch installed Chrome (real TLS/automation fingerprint) if
+    available, falling back to Playwright's bundled Chromium otherwise."""
+    try:
+        return p.chromium.launch(channel="chrome", headless=headless)
+    except Exception:
+        return p.chromium.launch(headless=headless)
 
 
 def _load_session() -> dict[str, Any] | None:
@@ -59,10 +68,12 @@ def garmin_login(timeout_seconds: int = 300) -> str:
         timeout_seconds: how long to wait for you to finish logging in.
     """
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
+        # Bundled Chromium's automation fingerprints (navigator.webdriver,
+        # etc.) trip Cloudflare's bot check. Real installed Chrome doesn't.
+        browser = _launch_real_chrome(p, headless=False)
         context = browser.new_context()
         page = context.new_page()
-        page.goto(LOGIN_URL)
+        page.goto(LOGIN_URL, wait_until="domcontentloaded")
 
         try:
             page.wait_for_url("**/modern**", timeout=timeout_seconds * 1000)
@@ -131,7 +142,7 @@ def _api_get(path: str, params: dict[str, Any] | None = None) -> Any:
         query = "?" + urlencode({k: v for k, v in params.items() if v is not None})
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = _launch_real_chrome(p, headless=True)
         context = browser.new_context()
         context.add_cookies(
             [
@@ -147,7 +158,7 @@ def _api_get(path: str, params: dict[str, Any] | None = None) -> Any:
         page = context.new_page()
         # Land on same-origin page first so relative fetch() calls work
         # and we don't trip an SSO redirect.
-        page.goto(ORIGIN_URL)
+        page.goto(ORIGIN_URL, wait_until="domcontentloaded")
 
         result = page.evaluate(
             """
