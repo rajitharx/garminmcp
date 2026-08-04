@@ -6,10 +6,11 @@ body battery) as MCP tools over stdio.
 As of March 2026 Garmin fronts connect.garmin.com with Cloudflare TLS
 fingerprinting that blocks plain HTTP clients (requests/curl/node fetch),
 which broke garth and python-garminconnect. To get through it, every
-request here runs *inside* a real Chromium browser via Playwright
-(page.evaluate + fetch), so it carries a genuine Chrome TLS fingerprint.
-Login is done once, manually, in a visible browser window; the resulting
-cookies + CSRF token are cached to disk and reused by headless calls.
+request here runs *inside* a real browser, so it carries a genuine
+fingerprint. Login is done once, manually, in your actual Safari (via
+safaridriver/Selenium - avoids the profile-locking issues of driving a
+real Chrome profile); the resulting cookies + CSRF token are cached to
+disk and reused by headless Chrome for the data calls.
 """
 
 import json
@@ -21,6 +22,8 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from playwright.sync_api import sync_playwright
+from selenium import webdriver
+from selenium.webdriver.support.ui import WebDriverWait
 
 SESSION_DIR = Path(os.environ.get("GARMIN_SESSION_DIR", Path.home() / ".garminmcp"))
 SESSION_FILE = SESSION_DIR / "session.json"
@@ -56,59 +59,68 @@ def _save_session(cookies: list[dict], csrf_token: str, display_name: str | None
 
 @mcp.tool()
 def garmin_login(timeout_seconds: int = 300) -> str:
-    """Open a real browser window to log into Garmin Connect manually.
+    """Open Safari to log into Garmin Connect manually.
 
     Run this once (and again whenever calls start failing with an auth
-    error - sessions expire after a few hours). It opens a visible Chromium
-    window; log in with your Garmin username/password (and any MFA) there,
-    then this tool detects success, captures the session, and closes the
-    window.
+    error - sessions expire after a few hours). It opens a Safari window
+    via safaridriver; log in with your Garmin username/password (and any
+    MFA) there - Safari's own Keychain-backed autofill should offer your
+    saved password. This tool then detects success, captures the session,
+    and closes the window.
+
+    One-time setup required before this works: in Safari, enable
+    Settings > Advanced > "Show features for web developers", then
+    Develop menu > "Allow Remote Automation"; and run `safaridriver
+    --enable` once in Terminal.
 
     Args:
         timeout_seconds: how long to wait for you to finish logging in.
     """
-    with sync_playwright() as p:
-        # Bundled Chromium's automation fingerprints (navigator.webdriver,
-        # etc.) trip Cloudflare's bot check. Real installed Chrome doesn't.
-        browser = _launch_real_chrome(p, headless=False)
-        context = browser.new_context()
-        page = context.new_page()
-        page.goto(LOGIN_URL, wait_until="domcontentloaded")
+    try:
+        driver = webdriver.Safari()
+    except Exception as e:
+        return (
+            f"Could not start Safari automation: {e}. Make sure "
+            "'Allow Remote Automation' is enabled in Safari's Develop menu "
+            "and you've run `safaridriver --enable` once in Terminal."
+        )
 
+    try:
+        driver.get(LOGIN_URL)
         try:
-            page.wait_for_url("**/modern**", timeout=timeout_seconds * 1000)
+            WebDriverWait(driver, timeout_seconds).until(
+                lambda d: "/modern" in d.current_url
+                and "sso.garmin.com" not in d.current_url
+            )
         except Exception:
-            browser.close()
             return (
                 "Timed out waiting for login. Run garmin_login again and "
-                "complete the sign-in in the browser window that opens."
+                "complete the sign-in in the Safari window that opens."
             )
 
-        csrf_token = page.evaluate(
-            "document.querySelector('meta[name=\"csrf-token\"]')?.content "
-            "|| window.CSRF_TOKEN || ''"
+        csrf_token = driver.execute_script(
+            "return document.querySelector('meta[name=\"csrf-token\"]')?.content "
+            "|| window.CSRF_TOKEN || '';"
         )
-        cookies = [c for c in context.cookies() if "garmin" in c["domain"]]
+        cookies = [c for c in driver.get_cookies() if "garmin" in c["domain"]]
 
         display_name = None
         try:
-            resp = page.evaluate(
+            resp = driver.execute_async_script(
                 """
-                async () => {
-                    const r = await fetch('/userprofile-service/socialProfile', {
-                        headers: {'accept': 'application/json'},
-                        credentials: 'include'
-                    });
-                    return r.ok ? await r.json() : null;
-                }
+                var callback = arguments[arguments.length - 1];
+                fetch('/userprofile-service/socialProfile', {
+                    headers: {'accept': 'application/json'},
+                    credentials: 'include'
+                }).then(r => r.ok ? r.json() : null).then(callback).catch(() => callback(null));
                 """
             )
             if resp:
                 display_name = resp.get("displayName")
         except Exception:
             pass
-
-        browser.close()
+    finally:
+        driver.quit()
 
     _save_session(cookies, csrf_token, display_name)
     return "Logged in and session saved." + (

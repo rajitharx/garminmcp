@@ -7,8 +7,9 @@ heart rate, body battery) as tools for Claude, over stdio.
 Cloudflare TLS fingerprinting that blocks plain HTTP clients (this is what
 broke `garth` and `python-garminconnect`). To get through it, every request
 here runs inside a real headless Chromium browser via Playwright, so it
-carries a genuine Chrome TLS fingerprint. Login itself is done once, by hand,
-in a visible browser window that this server opens for you.
+carries a genuine Chrome TLS fingerprint. Login itself is done once, by
+hand, in your actual **Safari** (via `safaridriver`/Selenium) — this avoids
+the profile-locking headaches of driving a real Chrome profile.
 
 ## Setup
 
@@ -17,18 +18,24 @@ uv sync
 uv run playwright install chromium
 ```
 
+One-time Safari setup (needed for the login step only):
+
+1. Safari → Settings → Advanced → enable "Show features for web developers"
+2. Safari's new Develop menu → enable "Allow Remote Automation"
+3. In Terminal: `safaridriver --enable` (prompts for your admin password)
+
 Log in once via the `garmin_login` MCP tool (or run it directly):
 
 ```bash
 uv run python -c "import server; print(server.garmin_login())"
 ```
 
-A Chromium window opens — sign in with your Garmin username/password (and
-MFA if you use it). On success, cookies + a CSRF token are cached to
-`~/.garminmcp/session.json` (override the directory with `GARMIN_SESSION_DIR`).
-Sessions expire after a few hours; when calls start failing with an auth
-error, just run `garmin_login` again. `check_session` tells you if the
-current session still works.
+A Safari window opens on Garmin's sign-in page; Safari's own Keychain-backed
+autofill should offer your saved Garmin password there. On success, cookies
++ a CSRF token are cached to `~/.garminmcp/session.json` (override the
+directory with `GARMIN_SESSION_DIR`). Sessions expire after a few hours;
+when calls start failing with an auth error, just run `garmin_login` again.
+`check_session` tells you if the current session still works.
 
 ## Using it with Claude Code / Claude Desktop
 
