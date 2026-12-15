@@ -15,18 +15,22 @@ disk and reused by headless Chrome for the data calls.
 
 import json
 import os
+import secrets
 import stat
+import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from playwright.sync_api import sync_playwright
 from selenium import webdriver
 from selenium.webdriver.support.ui import WebDriverWait
 
 SESSION_DIR = Path(os.environ.get("GARMIN_SESSION_DIR", Path.home() / ".garminmcp"))
 SESSION_FILE = SESSION_DIR / "session.json"
+MCP_TOKEN_FILE = SESSION_DIR / "mcp_token"
 
 LOGIN_URL = "https://connect.garmin.com/modern"
 ORIGIN_URL = "https://connect.garmin.com/site-status/garmin-connect-status.json"
@@ -293,5 +297,35 @@ def get_body_battery(days: int = 1) -> list[dict]:
     )
 
 
+def _load_or_create_mcp_token() -> str:
+    """A random path secret gating the HTTP transport, since this server has
+    no OAuth and exposes personal health data once tunneled to the internet.
+    Persisted so the connector URL you register in claude.ai stays valid
+    across restarts."""
+    if MCP_TOKEN_FILE.exists():
+        return MCP_TOKEN_FILE.read_text().strip()
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(32)
+    MCP_TOKEN_FILE.write_text(token)
+    MCP_TOKEN_FILE.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    return token
+
+
 if __name__ == "__main__":
-    mcp.run()
+    if "--http" in sys.argv:
+        token = _load_or_create_mcp_token()
+        port = int(os.environ.get("GARMIN_MCP_PORT", "8765"))
+        path = f"/mcp/{token}"
+        print(f"Serving MCP over streamable-http on http://127.0.0.1:{port}{path}", file=sys.stderr)
+        # Fronted by a Cloudflare tunnel whose Host header won't be
+        # localhost, and whose hostname changes on every restart, so we rely
+        # on the secret path token above rather than host allow-listing.
+        mcp.run(
+            transport="streamable-http",
+            host="127.0.0.1",
+            port=port,
+            streamable_http_path=path,
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        )
+    else:
+        mcp.run()
